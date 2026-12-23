@@ -1,0 +1,247 @@
+Copyright (c) 2026 Juan SR. Free software under the GNU Lesser General Public License, version 2.1 or (at your option) any
+later version, like FFmpeg. It comes WITHOUT ANY WARRANTY. The licence is COPYING.LGPLv2.1 in FFmpeg's source.
+
+What Docs changes in FFmpeg 9.0.3 (23 Dec 2026). scripts/build-ffmpeg.sh applies this to the official release. All of it is
+for a damaged or hostile file: a small one that would take gigabytes of memory, or minutes to open. The LGPL asks a changed
+file to say so, with the date: each does, in words scripts/check_store_build.py looks for in the libraries.
+
+- libavcodec/options_table.h: no decoder takes a picture of more pixels than 8192 x 4352, 8K. It is the library's own
+  default because FFmpeg makes decoders that no option of the app's reaches: a stream that appears while its file is read
+  (MPEG-PS, FLV), one made anew when a stream's settings change.
+- libavformat/avidec.c: an AVI stream with one index entry has it split into pieces of 1 KB or more, each with an entry of
+  its own. The pieces of all the streams together stop at the size of the file, whatever their entries claim to hold.
+- libavutil/dict.c: a list of tags stops at 10,000 of them.
+- libavutil/mem.c and mem.h: av_max_alloc() limits all the memory FFmpeg's allocator holds, not one block of it. Nearly
+  everything FFmpeg allocates goes through here, so this is the limit behind the others, for whatever else a file can hold.
+  The app sets it (InputLimits.maxMemory). The last sixteenth is for small blocks, because some of FFmpeg doesn't expect
+  those to fail. They are counted apart, because malloc can give out a larger block than was asked for, which would use up
+  their share. av_refused_allocs() is new: FFmpeg can go on without the memory it was refused and leave a hole in a film,
+  so the app asks it whether that happened (InputLimits.withoutHoles).
+- libswresample/swresample.c: refused a larger buffer, the resampler forgot the one it had, which was then never freed.
+
+--- a/libavcodec/options_table.h
++++ b/libavcodec/options_table.h
+@@ -397,7 +397,7 @@
+ {"codec_whitelist", "List of decoders that are allowed to be used", OFFSET(codec_whitelist), AV_OPT_TYPE_STRING, { .str = NULL },  0, 0, A|V|S|D },
+ {"pixel_format", "set pixel format", OFFSET(pix_fmt), AV_OPT_TYPE_PIXEL_FMT, {.i64=AV_PIX_FMT_NONE}, -1, INT_MAX, 0 },
+ {"video_size", "set video size", OFFSET(width), AV_OPT_TYPE_IMAGE_SIZE, {.str=NULL}, 0, INT_MAX, 0 },
+-{"max_pixels", "Maximum number of pixels", OFFSET(max_pixels), AV_OPT_TYPE_INT64, {.i64 = INT_MAX }, 0, INT_MAX, A|V|S|D|E },
++{"max_pixels", "Maximum number of pixels (Docs, 23 Dec 2026: 8192 x 4352 by default)", OFFSET(max_pixels), AV_OPT_TYPE_INT64, {.i64 = 8192 * 4352 }, 0, INT_MAX, A|V|S|D|E },
+ {"max_samples", "Maximum number of samples", OFFSET(max_samples), AV_OPT_TYPE_INT64, {.i64 = INT_MAX }, 0, INT_MAX, A|D|E },
+ {"hwaccel_flags", NULL, OFFSET(hwaccel_flags), AV_OPT_TYPE_FLAGS, {.i64 = AV_HWACCEL_FLAG_IGNORE_LEVEL }, 0, UINT_MAX, V|D, .unit = "hwaccel_flags"},
+ {"ignore_level", "ignore level even if the codec level used is unknown or higher than the maximum supported level reported by the hardware driver", 0, AV_OPT_TYPE_CONST, { .i64 = AV_HWACCEL_FLAG_IGNORE_LEVEL }, INT_MIN, INT_MAX, V | D, .unit = "hwaccel_flags" },
+--- a/libavformat/avidec.c
++++ b/libavformat/avidec.c
+@@ -295,6 +295,12 @@
+ {
+     int i;
+     int64_t j;
++    /* Changed for Docs, 23 Dec 2026: all the streams together hold no more
++     * than the file does, whatever size their only entries claim. */
++    int64_t left = avio_size(s->pb);
++
++    if (left < 0)
++        left = INT64_MAX;
+ 
+     for (i = 0; i < s->nb_streams; i++) {
+         AVStream *st   = s->streams[i];
+@@ -313,6 +319,12 @@
+         pos  = sti->index_entries[0].pos;
+         size = sti->index_entries[0].size;
+         ts   = sti->index_entries[0].timestamp;
++
++        if (size > left) {
++            av_log(s, AV_LOG_WARNING, "The index claims more than the file holds (Docs, 23 Dec 2026)\n");
++            size = left;
++        }
++        left -= FFMAX(size, 0);
+ 
+         for (j = 0; j < size; j += max)
+             av_add_index_entry(st, pos + j, ts + j, FFMIN(max, size - j), 0,
+--- a/libavutil/dict.c
++++ b/libavutil/dict.c
+@@ -29,6 +29,11 @@
+ #include "mem.h"
+ #include "bprint.h"
+ 
++/* Changed for Docs, 23 Dec 2026: each new entry is compared with all there
++ * are, so a very long list takes minutes. */
++static const char av_used docs_change[] =
++    "A dictionary holds 10000 entries at most (Docs, 23 Dec 2026)";
++
+ struct AVDictionary {
+     int count;
+     AVDictionaryEntry *elems;
+@@ -145,8 +150,10 @@
+         av_free(tag->key);
+         *tag = m->elems[--m->count];
+     } else if (copy_value) {
+-        AVDictionaryEntry *tmp = av_realloc_array(m->elems,
+-                                                  m->count + 1, sizeof(*m->elems));
++        AVDictionaryEntry *tmp;
++        if (m->count >= 10000)
++            goto enomem;
++        tmp = av_realloc_array(m->elems, m->count + 1, sizeof(*m->elems));
+         if (!tmp)
+             goto enomem;
+         m->elems = tmp;
+--- a/libavutil/mem.c
++++ b/libavutil/mem.c
+@@ -72,9 +72,62 @@
+  * Note that this will cost performance. */
+ 
+ static atomic_size_t max_alloc_size = INT_MAX;
++
++/* Changed for Docs, 23 Dec 2026: av_max_alloc() limits what all the blocks
++ * hold together, not each of them. A small file can make FFmpeg take a great
++ * many, every one of a reasonable size. */
++static const char av_used docs_change[] =
++    "av_max_alloc() limits all the memory held (Docs, 23 Dec 2026)";
++#define SMALL_BLOCK 65536
++static atomic_ptrdiff_t held_size[2]; /* by the small blocks, by the larger ones */
++static _Thread_local unsigned refused;
++
++size_t malloc_size(const void *ptr); /* Apple's: the size of a block, 0 for NULL */
++
++/* Whether a block that holds before bytes may hold size. Blocks of 64 KB at most
++ * can have a sixteenth of the limit whatever the larger ones hold, and more only
++ * if there is room: much of FFmpeg never expects those to fail, and some of it
++ * then stops the program. The larger ones can pass the limit: malloc can give out
++ * a block up to twice the size asked for, and threads can ask at once. */
++static int may_hold(size_t before, size_t size)
++{
++    size_t max = atomic_load_explicit(&max_alloc_size, memory_order_relaxed);
++    ptrdiff_t small = atomic_load_explicit(&held_size[0], memory_order_relaxed);
++    ptrdiff_t large = atomic_load_explicit(&held_size[1], memory_order_relaxed);
++    ptrdiff_t part = max / 16, more;
++
++    if (size > max) /* a damaged length, more likely than a real need */
++        return 0;
++    if (size <= before)
++        return 1;
++    more = size - before;
++    if (small + large + more <= (ptrdiff_t)max - (size > SMALL_BLOCK ? part : 0) ||
++        size <= SMALL_BLOCK && small + more <= part)
++        return 1;
++    refused++;
++    return 0;
++}
+ 
++unsigned av_refused_allocs(void)
++{
++    return refused;
++}
++
++static void count_block(size_t before, const void *ptr)
++{
++    size_t after = malloc_size(ptr);
++
++    if (before)
++        atomic_fetch_sub_explicit(&held_size[before > SMALL_BLOCK], before,
++                                  memory_order_relaxed);
++    if (after)
++        atomic_fetch_add_explicit(&held_size[after > SMALL_BLOCK], after,
++                                  memory_order_relaxed);
++}
++
+ void av_max_alloc(size_t max){
+-    atomic_store_explicit(&max_alloc_size, max, memory_order_relaxed);
++    atomic_store_explicit(&max_alloc_size, FFMIN(max, PTRDIFF_MAX),
++                          memory_order_relaxed);
+ }
+ 
+ static int size_mult(size_t a, size_t b, size_t *r)
+@@ -99,13 +152,14 @@
+ {
+     void *ptr = NULL;
+ 
+-    if (size > atomic_load_explicit(&max_alloc_size, memory_order_relaxed))
++    if (!may_hold(0, size))
+         return NULL;
+ 
+ #if HAVE_POSIX_MEMALIGN
+     if (size) //OS X on SDK 10.6 has a broken posix_memalign implementation
+     if (posix_memalign(&ptr, ALIGN, size))
+         ptr = NULL;
++    count_block(0, ptr);
+ #elif HAVE_ALIGNED_MALLOC
+     ptr = _aligned_malloc(size, ALIGN);
+ #elif HAVE_MEMALIGN
+@@ -155,13 +209,16 @@
+ void *av_realloc(void *ptr, size_t size)
+ {
+     void *ret;
+-    if (size > atomic_load_explicit(&max_alloc_size, memory_order_relaxed))
++    size_t before = malloc_size(ptr);
++    if (!may_hold(before, size))
+         return NULL;
+ 
+ #if HAVE_ALIGNED_MALLOC
+     ret = _aligned_realloc(ptr, size + !size, ALIGN);
+ #else
+     ret = realloc(ptr, size + !size);
++    if (ret)
++        count_block(before, ret);
+ #endif
+ #if CONFIG_MEMORY_POISONING
+     if (ret && !ptr)
+@@ -240,6 +297,7 @@
+ #if HAVE_ALIGNED_MALLOC
+     _aligned_free(ptr);
+ #else
++    count_block(malloc_size(ptr), NULL);
+     free(ptr);
+ #endif
+ }
+--- a/libavutil/mem.h
++++ b/libavutil/mem.h
+@@ -585,7 +585,9 @@
+ int av_size_mult(size_t a, size_t b, size_t *r);
+ 
+ /**
+- * Set the maximum size that may be allocated in one block.
++ * Set the maximum size that all the blocks may hold together, and so of each
++ * (changed for Docs, 23 Dec 2026: it was only the maximum of each). The last
++ * sixteenth of it is for blocks of 64 KB at most, whatever the larger ones hold.
+  *
+  * The value specified with this function is effective for all libavutil's @ref
+  * lavu_mem_funcs "heap management functions."
+@@ -598,6 +600,14 @@
+  *          this if you do not understand the full consequence of doing so.
+  */
+ void av_max_alloc(size_t max);
++
++/**
++ * How many blocks this thread was refused because of all that is held, not for
++ * their own size (added for Docs, 23 Dec 2026). A demuxer skips what it had no
++ * memory for as if the file were damaged there, and a muxer can write less
++ * than it was given: whoever needs all of it compares this before and after.
++ */
++unsigned av_refused_allocs(void);
+ 
+ /**
+  * @}
+--- a/libswresample/swresample.c
++++ b/libswresample/swresample.c
+@@ -405,6 +405,9 @@
+ 
+ }
+ 
++static const char av_used docs_change[] =
++    "A buffer that cannot grow is not lost (Docs, 23 Dec 2026)";
++
+ int swri_realloc_audio(AudioData *a, int count){
+     int i, countb;
+     AudioData old;
+@@ -424,8 +427,10 @@
+     av_assert0(a->ch_count);
+ 
+     a->data = av_calloc(countb, a->ch_count);
+-    if(!a->data)
++    if(!a->data) {
++        a->data = old.data; /* changed for Docs, 23 Dec 2026: it was lost */
+         return AVERROR(ENOMEM);
++    }
+     for(i=0; i<a->ch_count; i++){
+         a->ch[i]= a->data + i*(a->planar ? countb : a->bps);
+         if(a->count && a->planar) memcpy(a->ch[i], old.ch[i], a->count*a->bps);
